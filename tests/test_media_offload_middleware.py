@@ -139,7 +139,7 @@ class TestSecondPass:
         assert block["type"] == "text"
         # Placeholder must mention how to retrieve, the SHA prefix, and the path.
         text = block["text"]
-        assert "read_file" in text
+        assert "analyze_image" in text
         assert sha[:12] in text
         assert path in text
 

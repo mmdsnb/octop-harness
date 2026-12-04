@@ -9,6 +9,9 @@ payload shape as tool approval.
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+from pathlib import Path
 from typing import Annotated, Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -37,6 +40,33 @@ def managed_session_mode(config: RunnableConfig) -> str:
     if not isinstance(configurable, dict):
         return ""
     raw = configurable.get("acp_session_mode")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def managed_model(config: RunnableConfig) -> str:
+    """ACP model value chosen for this turn. Empty keeps the runner default."""
+    configurable = config.get("configurable")
+    if not isinstance(configurable, dict):
+        return ""
+    raw = configurable.get("acp_model")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def managed_title(config: RunnableConfig) -> str:
+    """Conversation title to mirror onto the ACP session. Empty leaves it."""
+    configurable = config.get("configurable")
+    if not isinstance(configurable, dict):
+        return ""
+    raw = configurable.get("acp_title")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def managed_system_prompt(config: RunnableConfig) -> str:
+    """Session system prompt the host wants applied when the ACP session opens."""
+    configurable = config.get("configurable")
+    if not isinstance(configurable, dict):
+        return ""
+    raw = configurable.get("acp_system_prompt")
     return raw.strip() if isinstance(raw, str) else ""
 
 
@@ -283,23 +313,94 @@ def _managed_history_messages(
     return stored
 
 
-def _user_text(messages: list[Any]) -> str:
+_IMAGE_BLOCK_TYPES = frozenset({"image", "image_url", "input_image"})
+_IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+_PROMPT_IMAGE_MAX_BYTES = 2 * 1024 * 1024
+_PROMPT_IMAGE_MAX_COUNT = 4
+_WORKSPACE_SCHEME = "workspace://"
+
+
+def _sniff_image_mime(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def _read_workspace_image(path: str, cwd: str) -> bytes | None:
+    root = Path(cwd).resolve()
+    rel = path[len(_WORKSPACE_SCHEME) :] if path.startswith(_WORKSPACE_SCHEME) else path
+    candidate = (root / rel.lstrip("/")).resolve()
+    if not candidate.is_relative_to(root) or not candidate.is_file():
+        return None
+    return candidate.read_bytes()
+
+
+def _image_prompt_block(block: dict[str, Any], cwd: str) -> dict[str, Any] | None:
+    """Turn a state image block into an ACP ``image`` prompt block.
+
+    Path-only ``workspace://`` refs are read here, right before the prompt, so
+    base64 never lands in checkpoint state. Oversized or unsupported images
+    are dropped; the backend then sees text only, as it did before.
+    """
+    raw: bytes | None = None
+    mime = str(block.get("mime_type") or block.get("mimeType") or "").strip()
+    workspace_path = str(block.get("workspace_path") or "").strip()
+    if workspace_path:
+        raw = _read_workspace_image(workspace_path, cwd)
+    url = block.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    if raw is None and isinstance(url, str):
+        url = url.strip()
+        if url.startswith("data:"):
+            header, _, payload = url.partition(",")
+            if ";base64" in header:
+                mime = mime or header[5:].split(";", 1)[0]
+                with contextlib.suppress(ValueError):
+                    raw = base64.b64decode(payload, validate=True)
+            elif payload:
+                raw = payload.encode()
+        elif url.startswith(_WORKSPACE_SCHEME):
+            raw = _read_workspace_image(url, cwd)
+    if not raw or len(raw) > _PROMPT_IMAGE_MAX_BYTES:
+        return None
+    mime = mime.lower().split(";", 1)[0].strip() or _sniff_image_mime(raw)
+    if mime not in _IMAGE_MIME_TYPES:
+        return None
+    return {"type": "image", "data": base64.b64encode(raw).decode(), "mime_type": mime}
+
+
+def _user_prompt_blocks(messages: list[Any], cwd: str) -> list[dict[str, Any]]:
+    """Text plus images from the latest user message, in message order."""
     for message in reversed(messages):
-        role = getattr(message, "type", None)
-        if role not in {"human", "user"}:
+        if getattr(message, "type", None) not in {"human", "user"}:
             continue
         content = getattr(message, "content", "")
         if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts: list[str] = []
-            for block in content:
-                if isinstance(block, str):
-                    parts.append(block)
-                elif isinstance(block, dict) and block.get("type") == "text":
-                    parts.append(str(block.get("text") or ""))
-            return "".join(parts)
-    return ""
+            return [{"type": "text", "text": content}]
+        if not isinstance(content, list):
+            continue
+        texts: list[str] = []
+        images: list[dict[str, Any]] = []
+        for block in content:
+            if isinstance(block, str):
+                texts.append(block)
+            elif isinstance(block, dict):
+                btype = str(block.get("type") or "")
+                if btype == "text":
+                    texts.append(str(block.get("text") or ""))
+                elif btype in _IMAGE_BLOCK_TYPES and len(images) < _PROMPT_IMAGE_MAX_COUNT:
+                    image = _image_prompt_block(block, cwd)
+                    if image is not None:
+                        images.append(image)
+        return [{"type": "text", "text": "".join(texts)}, *images]
+    return []
 
 
 def _decision_type(decision: Any) -> str | None:
@@ -404,6 +505,9 @@ class AcpRunnerChatModel(BaseChatModel):
     locale: str = ""
     permission_mode: str = "ask"
     session_mode: str = ""
+    model: str = ""
+    title: str = ""
+    system_prompt: str = ""
     _permission: Any = PrivateAttr(default=None)
 
     @property
@@ -463,18 +567,22 @@ class AcpRunnerChatModel(BaseChatModel):
                         on_message=on_message,
                     )
                 else:
+                    blocks = _user_prompt_blocks(list(messages), self.cwd)
+                    if blocks:
+                        blocks[0]["text"] = append_prompt_note(blocks[0]["text"], self.prompt_note)
                     result = await self.service.run_turn(
                         thread_id=self.thread_id,
                         runner=self.runner,
-                        prompt_blocks=[
-                            {"type": "text", "text": append_prompt_note(_user_text(list(messages)), self.prompt_note)}
-                        ],
+                        prompt_blocks=blocks,
                         cwd=self.cwd,
                         on_message=on_message,
                         mcp_servers=self.mcp_servers,
                         locale=self.locale,
                         permission_mode=self.permission_mode,
                         session_mode=self.session_mode,
+                        model=self.model,
+                        title=self.title,
+                        system_prompt=self.system_prompt,
                     )
                 if result.get("status") == "permission_required":
                     self._permission = result.get("suspended_permission")
@@ -516,6 +624,9 @@ def build_managed_graph(
             locale=_locale(config),
             permission_mode=managed_permission_mode(config),
             session_mode=managed_session_mode(config),
+            model=managed_model(config),
+            title=managed_title(config),
+            system_prompt=managed_system_prompt(config),
         )
         text_parts: list[str] = []
         reasoning_parts: list[str] = []

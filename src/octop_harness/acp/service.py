@@ -59,10 +59,14 @@ class _Conversation:
     turn_lock: asyncio.Lock
     prompt_task: asyncio.Task[Any] | None = None
     load_supported: bool = False
+    image_prompt_supported: bool = False
     mcp_key: str = ""
     mcp_degraded: bool = False
     mcp_notice_sent: bool = False
     current_mode_id: str | None = None
+    current_model_id: str = ""
+    current_title: str = ""
+    title_unsupported: bool = False
     available_modes: tuple[Any, ...] = ()
     default_mode_id: str | None = None
 
@@ -87,6 +91,9 @@ class ACPService:
         locale: str = "",
         permission_mode: str = "ask",
         session_mode: str = "",
+        model: str = "",
+        title: str = "",
+        system_prompt: str = "",
     ) -> dict[str, Any]:
         attached = None if mcp_servers is None else acp_mcp_servers_from_specs(mcp_servers)
         reopened = False
@@ -104,6 +111,7 @@ class ACPService:
             cwd=cwd,
             require_existing=require_existing,
             mcp_servers=attached,
+            system_prompt=system_prompt,
         )
         async with conversation.turn_lock:
             if conversation.client.pending_permission is not None:
@@ -117,7 +125,11 @@ class ACPService:
 
             conversation.cwd = cwd or conversation.cwd
             conversation.client.update_cwd(conversation.cwd)
+            if not conversation.image_prompt_supported:
+                prompt_blocks = [block for block in prompt_blocks if block.get("type") == "text"]
             await self._apply_permission_mode(conversation, permission_mode, session_mode=session_mode)
+            await self._apply_model_option(conversation, model)
+            await self._apply_title(conversation, title)
             conversation.client.start_prompt(on_message)
             if not conversation.mcp_notice_sent:
                 notice = collaboration_notice(
@@ -250,6 +262,7 @@ class ACPService:
         cwd: str,
         require_existing: bool,
         mcp_servers: Sequence[Any] | None = None,
+        system_prompt: str = "",
     ) -> _Conversation:
         runner_config = self._get_runner_config(runner)
         async with self._lock:
@@ -274,6 +287,7 @@ class ACPService:
             cwd=cwd or ".",
             runner_config=runner_config,
             mcp_servers=mcp_servers,
+            system_prompt=system_prompt,
         )
         async with self._lock:
             self._sessions[(thread_id, runner)] = conversation
@@ -294,6 +308,7 @@ class ACPService:
         cwd: str,
         runner_config: ACPRunnerConfig,
         mcp_servers: Sequence[Any] | None = None,
+        system_prompt: str = "",
     ) -> _Conversation:
         from acp import PROTOCOL_VERSION, spawn_agent_process
         from acp.schema import ClientCapabilities, Implementation
@@ -323,6 +338,8 @@ class ACPService:
                 raise ACPSessionError(f"Protocol mismatch: {initialized.protocol_version}")
             capabilities = getattr(initialized, "agent_capabilities", None)
             load_supported = bool(getattr(capabilities, "load_session", False))
+            prompt_capabilities = getattr(capabilities, "prompt_capabilities", None)
+            image_supported = bool(getattr(prompt_capabilities, "image", False))
             index = AcpSessionIndex(session_index_path(cwd))
             opened = await resume_or_create_session(
                 conn,
@@ -330,6 +347,7 @@ class ACPService:
                 session_id=index.get(thread_id, runner),
                 load_supported=load_supported,
                 mcp_servers=mcp_servers,
+                system_prompt=system_prompt,
             )
             index.put(thread_id, runner, opened.session_id)
             return _Conversation(
@@ -343,6 +361,7 @@ class ACPService:
                 exit_stack=exit_stack,
                 turn_lock=asyncio.Lock(),
                 load_supported=load_supported,
+                image_prompt_supported=image_supported,
                 mcp_key="" if mcp_servers is None else mcp_fingerprint(mcp_servers),
                 mcp_degraded=opened.mcp_degraded,
                 current_mode_id=opened.current_mode_id,
@@ -378,6 +397,58 @@ class ACPService:
             )
             return
         conversation.current_mode_id = target
+
+    async def _apply_model_option(self, conversation: _Conversation, model: str) -> None:
+        """Switch the ACP session to the host-selected model when it changed."""
+        target = (model or "").strip()
+        if not target or target == conversation.current_model_id:
+            return
+        try:
+            await conversation.conn.set_config_option(
+                config_id="model",
+                session_id=conversation.acp_session_id,
+                value=target,
+            )
+        except Exception:
+            logger.warning(
+                "ACP set_config_option model=%s failed for %s",
+                target,
+                conversation.acp_session_id,
+                exc_info=True,
+            )
+            return
+        conversation.current_model_id = target
+
+    async def _apply_title(self, conversation: _Conversation, title: str) -> None:
+        """Mirror the host's conversation title onto the runner's ACP session.
+
+        ``session/set_title`` is still an unstable ACP method, so the typed
+        client in the pinned SDK does not expose it; send the request on the
+        raw connection and remember runners that do not implement it.
+        """
+        target = (title or "").strip()
+        if not target or target == conversation.current_title or conversation.title_unsupported:
+            return
+        try:
+            await conversation.conn._conn.send_request(
+                "session/set_title",
+                {"sessionId": conversation.acp_session_id, "title": target},
+            )
+        except Exception as exc:
+            if getattr(exc, "code", None) == -32601:
+                conversation.title_unsupported = True
+                logger.info(
+                    "ACP runner %s does not implement session/set_title",
+                    conversation.runner,
+                )
+            else:
+                logger.warning(
+                    "ACP session/set_title failed for %s",
+                    conversation.acp_session_id,
+                    exc_info=True,
+                )
+            return
+        conversation.current_title = target
 
     async def _wait_for_prompt_outcome(self, *, conversation: _Conversation) -> dict[str, Any]:
         prompt_task = conversation.prompt_task
@@ -443,12 +514,21 @@ class ACPService:
     @staticmethod
     def _prompt_blocks_to_models(blocks: list[dict[str, Any]]) -> list[Any]:
         from acp import text_block
+        from acp.schema import ImageContentBlock
 
         out: list[Any] = []
         for block in blocks:
-            if block.get("type") != "text":
-                raise ACPConfigurationError("Only text prompt blocks are currently supported")
-            out.append(text_block(str(block.get("text", ""))))
+            btype = block.get("type")
+            if btype == "text":
+                out.append(text_block(str(block.get("text", ""))))
+            elif btype == "image":
+                data = block.get("data")
+                mime_type = block.get("mime_type")
+                if not isinstance(data, str) or not data or not isinstance(mime_type, str):
+                    raise ACPConfigurationError("Image prompt block needs data and mime_type")
+                out.append(ImageContentBlock(type="image", data=data, mime_type=mime_type))
+            else:
+                raise ACPConfigurationError(f"Unsupported prompt block type: {btype}")
         return out
 
 
@@ -470,6 +550,34 @@ def init_acp_service(service_key: str, config: ACPConfig) -> ACPService:
 def pop_acp_service(service_key: str) -> ACPService | None:
     """Detach the service for ``service_key`` without closing it yet."""
     return _services.pop(service_key, None)
+
+
+async def set_thread_title(thread_id: str, title: str, *, timeout: float = 3.0) -> bool:
+    """Mirror a host-side rename onto live ACP sessions of ``thread_id``.
+
+    Renames normally ride the next turn (``run_turn(title=...)``); this
+    pushes one immediately while a runner session is still open. Returns
+    whether any conversation accepted the title.
+    """
+    target = (title or "").strip()
+    if not thread_id or not target:
+        return False
+    applied = False
+    for service in list(_services.values()):
+        for conversation in list(service._sessions.values()):
+            if conversation.thread_id != thread_id:
+                continue
+            try:
+                await asyncio.wait_for(service._apply_title(conversation, target), timeout)
+            except Exception:
+                logger.warning(
+                    "ACP set_thread_title failed for %s",
+                    conversation.acp_session_id,
+                    exc_info=True,
+                )
+                continue
+            applied = applied or conversation.current_title == target
+    return applied
 
 
 def close_acp_service(service_key: str) -> None:

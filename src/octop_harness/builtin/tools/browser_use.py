@@ -340,6 +340,8 @@ _ACTION_ALIASES: dict[str, str] = {
     "scroll_up": "scroll",
     # Docs sometimes say "start" to bootstrap Chrome — list_tabs lazily opens a session.
     "start": "list_tabs",
+    "upload": "set_input_files",
+    "set_files": "set_input_files",
 }
 
 
@@ -377,17 +379,23 @@ def _kwargs_from_candidates(candidates: dict[str, Any]) -> dict[str, Any]:
 
 def _validate_action_params(action: str, kwargs: dict[str, Any]) -> str | None:
     """Return a human-readable error when required kwargs are missing."""
+    error: str | None = None
     if action == "navigate" and not kwargs.get("url"):
-        return "navigate requires a non-empty `url` (e.g. https://example.com). Pass the full destination URL."
-    if action == "click" and not kwargs.get("ref") and not kwargs.get("selector"):
-        return "click requires `ref` (from dom_tree) or `selector`."
-    if action == "type" and not kwargs.get("text"):
-        return "type requires `text` to insert."
-    if action == "eval_js" and not kwargs.get("expression"):
-        return "eval_js requires `expression` JavaScript to run."
-    if action in ("switch_tab", "close_tab") and not kwargs.get("tab_id"):
-        return f"{action} requires `tab_id` from list_tabs."
-    return None
+        error = "navigate requires a non-empty `url` (e.g. https://example.com). Pass the full destination URL."
+    elif action == "click" and not kwargs.get("ref") and not kwargs.get("selector"):
+        error = "click requires `ref` (from dom_tree) or `selector`."
+    elif action == "type" and not kwargs.get("text"):
+        error = "type requires `text` to insert."
+    elif action == "eval_js" and not kwargs.get("expression"):
+        error = "eval_js requires `expression` JavaScript to run."
+    elif action in ("switch_tab", "close_tab") and not kwargs.get("tab_id"):
+        error = f"{action} requires `tab_id` from list_tabs."
+    elif action == "set_input_files":
+        if not kwargs.get("files"):
+            error = "upload requires `files` — a non-empty list of local file paths readable by the browser."
+        elif not kwargs.get("ref") and not kwargs.get("selector"):
+            error = "upload requires `ref` (from dom_tree) or `selector` identifying the <input type=file>."
+    return error
 
 
 def _guard_browser_request(action: str, profile: str, url: str, output_path: str) -> str | None:
@@ -412,7 +420,7 @@ def _guard_browser_request(action: str, profile: str, url: str, output_path: str
 
 @tool
 async def browser_use(
-    action: Annotated[str, Field(description="Browser action, e.g. navigate, screenshot, dom_tree, click.")],
+    action: Annotated[str, Field(description="Browser action, e.g. navigate, screenshot, dom_tree, click, upload.")],
     *,
     profile: Annotated[
         str,
@@ -451,6 +459,15 @@ async def browser_use(
     query: Annotated[str, Field(default="", description="Alias for url when opening a page.")] = "",
     link: Annotated[str, Field(default="", description="Alias for url.")] = "",
     address: Annotated[str, Field(default="", description="Alias for url.")] = "",
+    files: Annotated[
+        list[str] | None,
+        Field(
+            default=None,
+            description=(
+                "For upload/set_input_files: local file paths (readable by the browser) to attach to the file input."
+            ),
+        ),
+    ] = None,
 ) -> str | list[dict[str, Any]]:
     """Drive a Chrome browser via the Chrome DevTools Protocol.
 
@@ -479,6 +496,13 @@ async def browser_use(
     - ``"scroll"`` (aliases: ``"scroll_down"``, ``"scroll_up"``) -- scroll the page;
       ``direction`` is ``"up"`` or ``"down"``, ``amount`` is pixels.
     - ``"hover"`` -- hover over the element identified by ``ref``.
+    - ``"upload"`` (alias: ``"set_input_files"``) -- attach local files to an
+      ``<input type=file>`` identified by ``ref`` or ``selector``. Pass
+      ``files`` as a list of absolute paths readable by the browser (same
+      host/container). Driven by CDP ``DOM.setFileInputFiles``, so the bytes
+      never go through page JS -- no ``file://`` fetch, mixed-content block,
+      or base64 round-trip. Use this to upload local images/documents to a
+      web form instead of injecting base64 via ``eval_js``.
     - ``"screenshot"`` (alias: ``"snapshot"``) -- capture the current page. Returns a multimodal
       block list (image + summary text) so vision-capable models see the
       PNG inline. ``full_page=True`` captures beyond the viewport (use
@@ -537,6 +561,7 @@ async def browser_use(
         "crop": crop,
         "path": path,
         "kill": kill,
+        "files": files,
     }
     kwargs = _kwargs_from_candidates(candidates)
 

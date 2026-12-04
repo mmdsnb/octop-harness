@@ -376,7 +376,14 @@ def _placeholder_text_block(tagged: dict[str, Any]) -> dict[str, Any]:
     size = tagged.get(_OFFLOAD_SIZE_KEY, 0)
     mime = tagged.get(_OFFLOAD_MIME_KEY, "?")
     short_sha = sha[:12] if isinstance(sha, str) else "?"
-    text = f"[{btype} offloaded: sha={short_sha} path={path} size={size}B mime={mime}; use read_file to retrieve bytes]"
+    # Image bytes are unreadable via read_file (binary guard); path them at
+    # the vision tool instead so the model does not burn a turn on a refusal.
+    retrieve = (
+        f'use analyze_image with paths=["{path}"] to view it'
+        if str(mime).startswith("image/")
+        else "use read_file to retrieve bytes"
+    )
+    text = f"[{btype} offloaded: sha={short_sha} path={path} size={size}B mime={mime}; {retrieve}]"
     return {"type": "text", "text": text}
 
 

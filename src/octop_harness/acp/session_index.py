@@ -127,6 +127,84 @@ def collaboration_notice(*, degraded: bool, reopened: bool, locale: str) -> str:
     return "\n".join(parts)
 
 
+_LOAD_FAILED: Any = object()
+
+
+def _session_kwargs(mcp_servers: Sequence[Any] | None, system_prompt: str) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if mcp_servers is not None:
+        kwargs["mcp_servers"] = list(mcp_servers)
+    if system_prompt:
+        kwargs["system_prompt"] = system_prompt
+    return kwargs
+
+
+async def _load_session(
+    conn: Any,
+    *,
+    cwd: str,
+    session_id: str,
+    mcp_servers: Sequence[Any] | None,
+    system_prompt: str,
+) -> Any:
+    """Load the stored session, retrying once without the system prompt."""
+    for prompt in [system_prompt, ""] if system_prompt else [""]:
+        try:
+            return await conn.load_session(cwd=cwd, session_id=session_id, **_session_kwargs(mcp_servers, prompt))
+        except Exception:
+            if prompt:
+                logger.warning(
+                    "ACP load_session rejected the system prompt; retrying without it",
+                    exc_info=True,
+                )
+            else:
+                logger.warning(
+                    "ACP load_session failed for %s; opening a new session",
+                    session_id,
+                    exc_info=True,
+                )
+    return _LOAD_FAILED
+
+
+async def _create_session(
+    conn: Any,
+    *,
+    cwd: str,
+    mcp_servers: Sequence[Any] | None,
+    system_prompt: str,
+) -> tuple[Any, bool]:
+    """Open a new session, dropping unsupported inputs instead of failing the turn."""
+    degraded = False
+    attempts: list[tuple[Sequence[Any] | None, str]] = []
+    if system_prompt:
+        attempts.append((mcp_servers, system_prompt))
+        attempts.append((mcp_servers, ""))
+    else:
+        attempts.append((mcp_servers, ""))
+    if mcp_servers:
+        attempts.append(([], ""))
+    last: Exception | None = None
+    for servers, prompt in attempts:
+        try:
+            created = await conn.new_session(cwd=cwd, **_session_kwargs(servers, prompt))
+            return created, degraded
+        except Exception as exc:
+            last = exc
+            if prompt:
+                logger.warning(
+                    "ACP new_session rejected the system prompt; retrying without it",
+                    exc_info=True,
+                )
+            elif servers:
+                logger.warning(
+                    "ACP new_session rejected MCP servers; opening the session without them",
+                    exc_info=True,
+                )
+                degraded = True
+    assert last is not None
+    raise last
+
+
 async def resume_or_create_session(
     conn: Any,
     *,
@@ -134,27 +212,29 @@ async def resume_or_create_session(
     session_id: str | None,
     load_supported: bool,
     mcp_servers: Sequence[Any] | None = None,
+    system_prompt: str = "",
 ) -> OpenedSession:
     """Reuse ``session_id`` when the agent can load it; otherwise open a new one.
 
     ``mcp_servers`` is the ACP server list for this session. ``None`` leaves the
     agent's own servers alone. When the agent rejects the list, the session opens
     once without it and ``mcp_degraded`` is set.
+
+    ``system_prompt`` is sent as ACP ``_meta`` for agents that accept a session
+    system prompt (acpw forwards it to its backend). Runners that reject the
+    field retry once without it, so the session still opens.
     """
     attached = None if mcp_servers is None else list(mcp_servers)
+    prompt = system_prompt.strip()
     if session_id and load_supported:
-        try:
-            kwargs: dict[str, Any] = {}
-            if attached is not None:
-                kwargs["mcp_servers"] = attached
-            loaded = await conn.load_session(cwd=cwd, session_id=session_id, **kwargs)
-        except Exception:
-            logger.warning(
-                "ACP load_session failed for %s; opening a new session",
-                session_id,
-                exc_info=True,
-            )
-        else:
+        loaded = await _load_session(
+            conn,
+            cwd=cwd,
+            session_id=session_id,
+            mcp_servers=attached,
+            system_prompt=prompt,
+        )
+        if loaded is not _LOAD_FAILED:
             logger.info("ACP resumed session %s", session_id)
             current, available, default = mode_state(loaded)
             return OpenedSession(
@@ -163,16 +243,12 @@ async def resume_or_create_session(
                 available_modes=tuple(available),
                 default_mode_id=default,
             )
-    degraded = False
-    try:
-        kwargs = {} if attached is None else {"mcp_servers": attached}
-        created = await conn.new_session(cwd=cwd, **kwargs)
-    except Exception:
-        if not attached:
-            raise
-        logger.warning("ACP new_session rejected MCP servers; opening the session without them", exc_info=True)
-        created = await conn.new_session(cwd=cwd, mcp_servers=[])
-        degraded = True
+    created, degraded = await _create_session(
+        conn,
+        cwd=cwd,
+        mcp_servers=attached,
+        system_prompt=prompt,
+    )
     new_id = str(getattr(created, "session_id", "") or "").strip()
     if not new_id:
         raise ACPSessionError("ACP new_session returned no session id")

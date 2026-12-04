@@ -131,6 +131,7 @@ _TOOLS_ALWAYS_KEPT = frozenset(
         "send_file_to_user",
         "browser_use",
         "desktop_screenshot",
+        "analyze_image",
     }
 )
 # Shown on the host decision card. They are not scored: a low score must not
