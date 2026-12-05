@@ -1,47 +1,33 @@
-"""Built-in tool: ``browser_use``.
+"""Built-in tool: ``browser_use`` (backed by ``agent-browser`` CLI).
 
-Thin wrapper around :func:`octop_browser.browser_tool` exposing it as a
-LangChain async ``@tool``. ``octop-browser`` drives Chrome via the
-Chrome DevTools Protocol with profile-based login persistence -- see
-https://pypi.org/project/octop-browser/ for the underlying API.
+Exposes a single unified browser automation tool to the agent. Chrome process
+lifecycle, per-user profile isolation, idle reaping, and Remote Browser panel
+coexistence continue to be managed by ``octop-browser``; all page inspection
+and interaction commands are executed via the ``agent-browser`` native CLI
+attached over CDP (``--cdp <port>``).
 
-``octop-browser`` ships as a required dependency of
-``octop-harness``, so ``browser_use`` is always available as a
-default tool. Chrome or Chromium must be present at runtime for the
-tool to actually drive a browser; missing-binary errors are surfaced
-back to the model as a JSON envelope rather than raising. The lazy
-``ImportError`` branch below is kept defensive in case a downstream
-packager strips the dependency.
+Two ergonomic features are preserved on top of the raw CLI output:
 
-Two ergonomic features are layered on top of the raw ``browser_tool``
-output:
-
-1. **Per-profile action history.** Each call appends ``{action, success}``
-   to a ring buffer keyed by ``profile`` (size 50, last 20 surfaced). The
-   buffer is embedded in every JSON payload as ``action_history`` /
-   ``total_actions_in_session``, giving the LLM enough self-context to
-   notice "I just clicked this button three times in a row" without a
-   separate middleware. The buffer is in-process only; it resets on agent
-   restart and is intentionally not persisted (cheap, transient,
-   per-session).
-
-2. **Multimodal screenshot result.** Successful ``screenshot`` calls
-   return a list of LangChain content blocks --
-   ``[image_block, text_block]`` -- so multimodal-capable models receive
-   the PNG inline alongside a short summary (path, size, dimensions, page
-   url/title). All other actions and any failure still return a JSON
-   string for stable downstream parsing.
+1. **Per-profile action history.** Each call appends ``{action, success}`` to
+   an in-process ring buffer keyed by ``profile`` (size 50, last 20 surfaced).
+2. **Multimodal screenshot result.** Successful ``screenshot`` calls whose
+   image lands on disk return LangChain content blocks
+   ``[image_block, text_block]`` so dashboard previews and ``analyze_image``
+   consume the saved file directly.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import re
+import shlex
+import shutil
+import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Annotated, Any
-from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from langchain_core.tools import tool
 from pydantic import Field
@@ -49,13 +35,49 @@ from pydantic import Field
 from octop_harness.backends.utils import DEFENSIVE_OP_ERRORS
 from octop_harness.security.ssrf import UnsafeAgentFetchUrlError, validate_agent_fetch_url
 
+logger = logging.getLogger(__name__)
+
 # ---- per-profile action history (ring buffer) ------------------------------
 
 _HISTORY_MAX = 50
 _HISTORY_WINDOW = 20
 _history: dict[str, list[dict[str, Any]]] = {}
-_TAB_LINE_RE = re.compile(r"^\[(?P<tab_id>[^\]]+)\]\s+.*?\s—\s(?P<url>\S.*)$")
+
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_IMAGE_PATH_RE = re.compile(r"""([^\s"'()]+\.(?:png|jpe?g|webp))""", re.IGNORECASE)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+_DEFAULT_TIMEOUT_SECONDS = 120.0
+_MAX_OUTPUT_CHARS = 64_000
+
+# Flags managed automatically by browser_use to guarantee per-user isolation.
+_DISALLOWED_FLAGS = frozenset(
+    {
+        "--cdp",
+        "--session",
+        "--session-name",
+        "--profile",
+        "--user-data-dir",
+        "--executable-path",
+        "--auto-connect",
+        "--provider",
+    }
+)
+
+_URL_SUBCOMMANDS = frozenset({"open", "goto", "navigate"})
+
+_STALE_CDP_MARKERS = (
+    "connection refused",
+    "econnrefused",
+    "target closed",
+    "browser has been closed",
+    "failed to connect",
+    "websocket",
+    "broken pipe",
+    "session closed",
+    "not connected",
+    "cdp",
+)
 
 
 def _record_history(profile: str, action: str, success: bool) -> int:
@@ -80,17 +102,262 @@ def _reset_history_for_tests() -> None:
     _history.clear()
 
 
-# ---- result formatting -----------------------------------------------------
+# ---- binary & runtime helpers ----------------------------------------------
 
 
-def _missing_dependency_error() -> str:
-    return (
-        "Error: browser_use requires the 'octop-browser' package. "
-        "It is normally installed as a default dependency of "
-        "octop-harness; reinstall the package, or run "
-        "`pip install octop-browser` directly. Chrome/Chromium must "
-        "also be available at runtime."
+def _find_agent_browser() -> str | None:
+    """Locate the ``agent-browser`` executable."""
+    override = os.environ.get("OCTOP_AGENT_BROWSER_BIN", "").strip()
+    if override:
+        return override if os.path.isfile(override) else shutil.which(override)
+    return shutil.which("agent-browser")
+
+
+def _command_timeout() -> float:
+    raw = os.environ.get("OCTOP_AGENT_BROWSER_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return _DEFAULT_TIMEOUT_SECONDS
+
+
+def _screenshots_dir() -> Path:
+    """Resolve the allowlisted screenshots directory shared with Octop preview."""
+    try:
+        from octop_browser.settings import settings as hb_settings
+
+        shots = Path(hb_settings.screenshots_dir)
+    except Exception:
+        shots = Path.home() / ".octop-browser" / "screenshots"
+    shots.mkdir(parents=True, exist_ok=True)
+    return shots
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def _truncate_output(text: str) -> str:
+    if len(text) <= _MAX_OUTPUT_CHARS:
+        return text
+    return text[:_MAX_OUTPUT_CHARS] + f"\n...[truncated {len(text) - _MAX_OUTPUT_CHARS} chars]"
+
+
+# ---- parsing & safety guards -----------------------------------------------
+
+
+def _parse_command(command: str) -> tuple[list[str], str | None]:
+    """Split a CLI command string into args, stripping a leading ``agent-browser``."""
+    raw = (command or "").strip()
+    if not raw:
+        return [], "command must not be empty (e.g. 'open https://example.com' or 'snapshot -i')."
+    try:
+        args = shlex.split(raw, posix=True)
+    except ValueError as exc:
+        return [], f"invalid command quoting: {exc}"
+    if args and args[0] == "agent-browser":
+        args = args[1:]
+    if not args:
+        return [], "command must include an agent-browser subcommand (e.g. 'snapshot -i')."
+    return args, None
+
+
+def _extract_positional_args(args: list[str]) -> list[str]:
+    """Return non-flag positional tokens after the subcommand."""
+    positionals: list[str] = []
+    after_sep = False
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if after_sep:
+            positionals.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_sep = True
+            i += 1
+            continue
+        if tok.startswith("-"):
+            # Flags taking a value in common commands; if written with '=' it's single-token.
+            if "=" not in tok and tok in {
+                "--screenshot-dir",
+                "--screenshot-format",
+                "--screenshot-quality",
+                "--threshold",
+                "--timeout",
+                "--headers",
+                "--by",
+                "--ref",
+                "-o",
+                "--output",
+                "-d",
+                "--depth",
+                "-s",
+                "--selector",
+            }:
+                i += 2
+                continue
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+    return positionals
+
+
+def _guard_navigation_url(subcmd: str, positionals: list[str]) -> str | None:
+    """Validate target URLs for navigation commands against SSRF rules."""
+    url: str | None = None
+    if subcmd in _URL_SUBCOMMANDS and positionals:
+        url = positionals[0]
+    elif subcmd == "read" and positionals:
+        target = positionals[0]
+        if "://" in target or target.lower().startswith(("http:", "https:", "file:", "ftp:")):
+            url = target
+    elif subcmd == "tab" and len(positionals) >= 2 and positionals[0].lower() == "new":
+        url = positionals[1]
+    if not url:
+        return None
+    try:
+        validate_agent_fetch_url(url)
+    except UnsafeAgentFetchUrlError as exc:
+        return str(exc)
+    return None
+
+
+def _guard_screenshot_paths(args: list[str], positionals: list[str]) -> str | None:
+    """Reject parent-directory segments in screenshot output paths."""
+    candidates = list(positionals)
+    for i, tok in enumerate(args[1:], start=1):
+        if tok == "--screenshot-dir" and i + 1 < len(args):
+            candidates.append(args[i + 1])
+        elif tok.startswith("--screenshot-dir="):
+            candidates.append(tok.split("=", 1)[1])
+    for candidate in candidates:
+        if ".." in Path(candidate).parts:
+            return "screenshot path must not contain '..'"
+    return None
+
+
+def _guard_request(profile: str, args: list[str]) -> str | None:
+    """Enforce profile isolation, SSRF protection, and screenshot path safety."""
+    if not _PROFILE_RE.fullmatch(profile):
+        return "profile must be 1-64 characters of letters, digits, '_' or '-'"
+
+    for tok in args:
+        if tok == "--":
+            break
+        flag_name = tok.split("=", 1)[0]
+        if flag_name in _DISALLOWED_FLAGS:
+            return f"flag '{flag_name}' is managed automatically by browser_use; omit it."
+
+    subcmd = args[0].lower()
+    if subcmd == "connect":
+        return "'connect' is managed automatically by browser_use; run browser commands directly."
+
+    positionals = _extract_positional_args(args)
+    url_err = _guard_navigation_url(subcmd, positionals)
+    if url_err:
+        return url_err
+    if subcmd == "screenshot":
+        return _guard_screenshot_paths(args, positionals)
+    return None
+
+
+def _is_stale_cdp_error(output: str) -> bool:
+    low = output.lower()
+    return any(marker in low for marker in _STALE_CDP_MARKERS)
+
+
+# ---- Chrome lifecycle bridge (via octop-browser) ---------------------------
+
+
+async def _ensure_cdp_port(profile: str) -> tuple[int, Any]:
+    """Ensure the user's isolated Chrome profile is running and return ``(port, idle_controller)``."""
+    from octop_browser.cdp.launcher import launch_or_attach
+    from octop_browser.idle import idle_controller_for
+    from octop_browser.mode import normalize_mode, resolve_headless
+    from octop_browser.profile import ProfileManager
+    from octop_browser.settings import settings as hb_settings
+
+    pm = ProfileManager()
+    prof = pm.get_or_create(profile)
+    mode = normalize_mode(getattr(hb_settings, "mode", None))
+    headless = resolve_headless(mode)
+    await launch_or_attach(prof, headless=headless)
+
+    idle = idle_controller_for(prof, hb_settings)
+    if idle is not None:
+        idle.start()
+    return prof.cdp_port, idle
+
+
+async def _close_profile_browser(profile: str, *, kill: bool, binary: str | None) -> str:
+    """Close the agent-browser session daemon and optionally terminate Chrome."""
+    session_name = f"octop-{profile}"
+    if binary:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                binary,
+                "--session",
+                session_name,
+                "close",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        except Exception:
+            logger.debug("agent-browser session close skipped for %s", session_name, exc_info=True)
+
+    try:
+        from octop_browser.cdp.launcher import terminate_browser
+        from octop_browser.profile import ProfileManager
+        from octop_browser.settings import settings as hb_settings
+        from octop_browser.tool_interface import _drop_session
+
+        await _drop_session(profile)
+        if kill:
+            prof = ProfileManager().get_or_create(profile)
+            await terminate_browser(prof, cdp_host=hb_settings.cdp_host)
+    except Exception:
+        logger.debug("octop-browser close cleanup skipped for %s", profile, exc_info=True)
+
+    return f"Closed browser session for profile '{profile}'" + (" (Chrome terminated)." if kill else ".")
+
+
+async def _exec_agent_browser(
+    binary: str,
+    *,
+    session_name: str,
+    cdp_port: int,
+    cli_args: list[str],
+    env: dict[str, str],
+    timeout: float,
+) -> tuple[int, str, str]:
+    """Run ``agent-browser`` once and return ``(returncode, stdout, stderr)``."""
+    cmd = [binary, "--session", session_name, "--cdp", str(cdp_port), *cli_args]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        return 124, "", f"agent-browser timed out after {timeout:.0f}s"
+
+    stdout = _strip_ansi(stdout_b.decode("utf-8", errors="replace"))
+    stderr = _strip_ansi(stderr_b.decode("utf-8", errors="replace"))
+    return proc.returncode or 0, stdout, stderr
+
+
+# ---- result formatting -----------------------------------------------------
 
 
 def _envelope(
@@ -118,527 +385,260 @@ def _envelope(
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _find_saved_screenshot(cli_args: list[str], output: str) -> Path | None:
+    """Locate the PNG/JPEG path written by ``agent-browser screenshot``."""
+    for match in reversed(list(_IMAGE_PATH_RE.finditer(output))):
+        candidate = Path(match.group(1)).expanduser()
+        if candidate.is_file():
+            return candidate
+    for pos in reversed(_extract_positional_args(cli_args)):
+        candidate = Path(pos).expanduser()
+        if candidate.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} and candidate.is_file():
+            return candidate
+    return None
+
+
 def _screenshot_blocks(
     *,
     profile: str,
-    saved_path: str,
+    saved_path: Path,
     metrics: dict[str, Any],
-    metadata: dict[str, Any] | None,
+    caption_output: str,
 ) -> list[dict[str, Any]]:
-    """Build ``[image_block, text_block]`` for a successful screenshot.
-
-    The image block follows the same shape as :func:`send_file_to_user`'s output
-    so multimodal-aware models (Claude 3.5+, GPT-4o, Gemini) consume it
-    directly.
-    """
-    abs_path = Path(saved_path).expanduser().absolute()
+    """Build ``[image_block, text_block]`` for a successful screenshot."""
+    abs_path = saved_path.expanduser().absolute()
+    suffix = abs_path.suffix.lower()
+    media_type = "image/jpeg" if suffix in {".jpg", ".jpeg"} else "image/webp" if suffix == ".webp" else "image/png"
     image_block: dict[str, Any] = {
         "type": "image",
         "source": {
             "type": "url",
             "url": abs_path.as_uri(),
-            "media_type": "image/png",
+            "media_type": media_type,
         },
         "filename": abs_path.name,
         "path": str(abs_path),
     }
 
-    md = metadata or {}
-    size_kb = metrics.get("screenshot_size_kb")
-    width = md.get("width")
-    height = md.get("height")
-    full_page = bool(md.get("full_page"))
-    page_url = str(md.get("url") or "")
-    page_title = str(md.get("title") or "")
-
-    qualifiers: list[str] = []
-    if size_kb:
-        qualifiers.append(f"{size_kb} KB")
-    if width and height:
-        qualifiers.append(f"{width}x{height}")
-    if full_page:
-        qualifiers.append("full_page")
-    summary = f"Screenshot saved to {abs_path}"
-    if qualifiers:
-        summary += " (" + ", ".join(qualifiers) + ")"
-    lines = [summary]
-    if page_title:
-        lines.append(f"page_title: {page_title}")
-    if page_url:
-        lines.append(f"page_url: {page_url}")
-
-    history = _history_payload(profile)
-    recent = ", ".join(f"{e['action']}{'' if e['success'] else '!'}" for e in history["action_history"])
-    if recent:
-        lines.append(f"recent_actions ({history['total_actions_in_session']}): {recent}")
-
-    text_block: dict[str, Any] = {"type": "text", "text": "\n".join(lines)}
+    size_kb = round(abs_path.stat().st_size / 1024, 1)
+    summary_lines = [f"Browser screenshot saved to {abs_path} ({size_kb} KB, profile={profile})."]
+    cleaned = caption_output.strip()
+    if cleaned:
+        summary_lines.append(cleaned)
+    summary_lines.append("Use analyze_image on this path whenever you need to inspect visual details.")
+    text_block: dict[str, Any] = {
+        "type": "text",
+        "text": "\n".join(summary_lines),
+        "metrics": metrics,
+        **_history_payload(profile),
+    }
     return [image_block, text_block]
 
 
-# ---- helpers ---------------------------------------------------------------
+# ---- tool entry point ------------------------------------------------------
 
 
-def _result_to_dict(result: Any) -> dict[str, Any]:
-    """Project a octop_browser ``ToolResult`` into a plain dict."""
-    metrics = getattr(result, "metrics", None)
-    metrics_dict: dict[str, Any] = {}
-    if metrics is not None:
-        metrics_dict = {
-            "duration_ms": getattr(metrics, "duration_ms", 0),
-            "estimated_tokens": getattr(metrics, "estimated_tokens", 0),
-            "dom_nodes_scanned": getattr(metrics, "dom_nodes_scanned", 0),
-            "screenshot_size_kb": getattr(metrics, "screenshot_size_kb", 0),
-        }
-    return {
-        "success": bool(getattr(result, "success", False)),
-        "content": getattr(result, "content", ""),
-        "error": getattr(result, "error", None),
-        "metrics": metrics_dict,
-        "metadata": getattr(result, "metadata", None),
-    }
-
-
-def _iter_listed_tabs(
-    content: Any,
-    metadata: dict[str, Any] | None = None,
-) -> list[tuple[str, str]]:
-    """Return ``(tab_id, url)`` pairs from ``list_tabs`` output.
-
-    Newer octop-browser versions expose structured tab data in metadata;
-    prefer that over parsing the human-readable content because page titles can
-    contain the same dash separator used in the fallback text format.
-    """
-    raw_tabs = (metadata or {}).get("tabs")
-    if isinstance(raw_tabs, list):
-        tabs_from_metadata: list[tuple[str, str]] = []
-        for item in raw_tabs:
-            if not isinstance(item, dict):
-                continue
-            tab_id = item.get("tab_id") or item.get("id")
-            url = item.get("url")
-            if isinstance(tab_id, str) and isinstance(url, str):
-                tabs_from_metadata.append((tab_id, url.strip()))
-        if tabs_from_metadata:
-            return tabs_from_metadata
-
-    tabs: list[tuple[str, str]] = []
-    for raw_line in str(content or "").splitlines():
-        match = _TAB_LINE_RE.match(raw_line.strip())
-        if not match:
-            continue
-        tabs.append((match.group("tab_id"), match.group("url").strip()))
-    return tabs
-
-
-def _canonical_url_parts(raw_url: str) -> tuple[str, str, str, str] | None:
-    """Return comparable URL parts, or ``None`` for non-HTTP(S) values."""
-    try:
-        parsed = urlsplit(raw_url.strip())
-    except ValueError:
-        return None
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        return None
-    path = parsed.path or "/"
-    if path != "/":
-        path = path.rstrip("/")
-    query_pairs = sorted(parse_qsl(parsed.query, keep_blank_values=True))
-    return (
-        parsed.scheme.lower(),
-        parsed.netloc.lower(),
-        path,
-        urlencode(query_pairs, doseq=True),
-    )
-
-
-def _urls_match_requested_open(requested_url: str, existing_url: str) -> bool:
-    """Whether an existing tab satisfies an agent request to open a URL.
-
-    Exact canonical URL matches are reused. Additionally, a request for a
-    site's root (for example ``https://weibo.com/``) may be satisfied by a
-    same-host redirect/login URL that Chrome already has open.
-    """
-    requested = _canonical_url_parts(requested_url)
-    existing = _canonical_url_parts(existing_url)
-    if requested is None or existing is None:
-        return False
-    if requested == existing:
-        return True
-    req_scheme, req_host, req_path, req_query = requested
-    ex_scheme, ex_host, _, _ = existing
-    return req_scheme == ex_scheme and req_host == ex_host and req_path == "/" and not req_query
-
-
-def _synthetic_reuse_result(
+async def _run_with_recovery(
+    binary: str,
     *,
-    action: str,
-    tab_id: str,
-    requested_url: str,
-    matched_url: str,
-) -> Any:
-    """Build a ToolResult-like object without importing octop_browser models."""
-    return SimpleNamespace(
-        success=True,
-        content=f"Reused existing tab {tab_id} for {requested_url}",
-        error=None,
-        metrics=SimpleNamespace(
-            action=action,
-            duration_ms=0,
-            estimated_tokens=0,
-            dom_nodes_scanned=0,
-            screenshot_size_kb=0,
-        ),
-        metadata={
-            "reused_existing_tab": True,
-            "tab_id": tab_id,
-            "requested_url": requested_url,
-            "matched_url": matched_url,
-        },
-    )
-
-
-async def _maybe_reuse_open_tab(
-    browser_tool: Any,
-    *,
-    action: str,
     profile: str,
-    url: str,
-) -> Any | None:
-    """Switch to an already-open matching tab instead of opening duplicates.
+    cli_args: list[str],
+    cdp_port: int,
+    idle_ctrl: Any,
+) -> tuple[int, str, str, int]:
+    """Execute ``agent-browser`` with idle-controller tracking and one stale-CDP retry."""
+    session_name = f"octop-{profile}"
+    env = dict(os.environ)
+    env["AGENT_BROWSER_SCREENSHOT_DIR"] = str(_screenshots_dir())
+    timeout = _command_timeout()
 
-    This is intentionally implemented in the high-level agent wrapper rather
-    than the lower-level ``octop_browser`` API: raw browser automation keeps
-    precise ``navigate`` / ``new_tab`` semantics, while chat usage gets
-    idempotent "open this site" behavior that survives LLM retries.
-    """
-    listed = _result_to_dict(await browser_tool(action="list_tabs", profile=profile))
-    if not listed["success"]:
-        return None
-    for tab_id, existing_url in _iter_listed_tabs(
-        listed["content"],
-        listed["metadata"],
-    ):
-        if not _urls_match_requested_open(url, existing_url):
-            continue
-        switched = _result_to_dict(await browser_tool(action="switch_tab", profile=profile, tab_id=tab_id))
-        if switched["success"]:
-            return _synthetic_reuse_result(
-                action=action,
-                tab_id=tab_id,
-                requested_url=url,
-                matched_url=existing_url,
+    if idle_ctrl is not None:
+        idle_ctrl.activity_started()
+    try:
+        rc, stdout, stderr = await _exec_agent_browser(
+            binary,
+            session_name=session_name,
+            cdp_port=cdp_port,
+            cli_args=cli_args,
+            env=env,
+            timeout=timeout,
+        )
+        if rc != 0 and _is_stale_cdp_error(f"{stderr}\n{stdout}"):
+            logger.info("browser_use detected stale CDP connection for %s; resetting daemon and retrying", profile)
+            await _close_profile_browser(profile, kill=False, binary=binary)
+            cdp_port, _ = await _ensure_cdp_port(profile)
+            rc, stdout, stderr = await _exec_agent_browser(
+                binary,
+                session_name=session_name,
+                cdp_port=cdp_port,
+                cli_args=cli_args,
+                env=env,
+                timeout=timeout,
             )
-    return None
+    finally:
+        if idle_ctrl is not None:
+            idle_ctrl.activity_finished()
+    return rc, stdout, stderr, cdp_port
 
 
-# ---- action normalization & validation ---------------------------------------
-
-_ACTION_ALIASES: dict[str, str] = {
-    "goto": "navigate",
-    "snapshot": "screenshot",
-    "scroll_down": "scroll",
-    "scroll_up": "scroll",
-    # Docs sometimes say "start" to bootstrap Chrome — list_tabs lazily opens a session.
-    "start": "list_tabs",
-    "upload": "set_input_files",
-    "set_files": "set_input_files",
-}
-
-
-def _normalize_action(action: str) -> tuple[str, str]:
-    """Return ``(normalized_action, original_action)``."""
-    return _ACTION_ALIASES.get(action, action), action
-
-
-def _coalesce_url(
-    url: str,
+def _format_exec_result(
     *,
-    target_url: str = "",
-    href: str = "",
-    query: str = "",
-    link: str = "",
-    address: str = "",
-) -> str:
-    for value in (url, target_url, href, query, link, address):
-        if value and value.strip():
-            return value.strip()
-    return ""
+    subcmd: str,
+    profile: str,
+    cli_args: list[str],
+    rc: int,
+    stdout: str,
+    stderr: str,
+    cdp_port: int,
+    duration_ms: int,
+) -> Any:
+    metrics = {"duration_ms": duration_ms}
+    success = rc == 0
+    _record_history(profile, subcmd, success=success)
 
+    if not success:
+        err_text = _truncate_output(stderr.strip() or stdout.strip() or f"agent-browser exited with code {rc}")
+        return _envelope(
+            action=subcmd,
+            profile=profile,
+            success=False,
+            content="",
+            error=err_text,
+            metrics=metrics,
+            metadata={"returncode": rc, "cdp_port": cdp_port},
+        )
 
-def _kwargs_from_candidates(candidates: dict[str, Any]) -> dict[str, Any]:
-    """Drop unset optional fields — empty strings and ``None`` are omitted."""
-    out: dict[str, Any] = {}
-    for key, value in candidates.items():
-        if value is None:
-            continue
-        if isinstance(value, str) and not value.strip():
-            continue
-        out[key] = value
-    return out
+    out_text = _truncate_output(stdout.strip() or stderr.strip())
+    if subcmd == "screenshot":
+        saved = _find_saved_screenshot(cli_args, out_text)
+        if saved is not None:
+            return _screenshot_blocks(
+                profile=profile,
+                saved_path=saved,
+                metrics=metrics,
+                caption_output=out_text,
+            )
 
-
-def _validate_action_params(action: str, kwargs: dict[str, Any]) -> str | None:
-    """Return a human-readable error when required kwargs are missing."""
-    error: str | None = None
-    if action == "navigate" and not kwargs.get("url"):
-        error = "navigate requires a non-empty `url` (e.g. https://example.com). Pass the full destination URL."
-    elif action == "click" and not kwargs.get("ref") and not kwargs.get("selector"):
-        error = "click requires `ref` (from dom_tree) or `selector`."
-    elif action == "type" and not kwargs.get("text"):
-        error = "type requires `text` to insert."
-    elif action == "eval_js" and not kwargs.get("expression"):
-        error = "eval_js requires `expression` JavaScript to run."
-    elif action in ("switch_tab", "close_tab") and not kwargs.get("tab_id"):
-        error = f"{action} requires `tab_id` from list_tabs."
-    elif action == "set_input_files":
-        if not kwargs.get("files"):
-            error = "upload requires `files` — a non-empty list of local file paths readable by the browser."
-        elif not kwargs.get("ref") and not kwargs.get("selector"):
-            error = "upload requires `ref` (from dom_tree) or `selector` identifying the <input type=file>."
-    return error
-
-
-def _guard_browser_request(action: str, profile: str, url: str, output_path: str) -> str | None:
-    """Reject a profile path, a private navigation target, or a parent-segment screenshot path.
-
-    ``web_fetch`` already refuses loopback and link-local URLs. Navigation has
-    to use the same check, or a restricted agent can open those addresses in
-    Chrome instead. The profile name is a directory under the browser profiles
-    root, so it has to be one path segment.
-    """
-    if not _PROFILE_RE.fullmatch(profile):
-        return "profile must be 1-64 characters of letters, digits, '_' or '-'"
-    if action in {"navigate", "new_tab"} and url:
-        try:
-            validate_agent_fetch_url(url)
-        except UnsafeAgentFetchUrlError as exc:
-            return str(exc)
-    if output_path and ".." in Path(output_path).parts:
-        return "screenshot path must not contain '..'"
-    return None
+    return _envelope(
+        action=subcmd,
+        profile=profile,
+        success=True,
+        content=out_text,
+        error=None,
+        metrics=metrics,
+        metadata={"cdp_port": cdp_port},
+    )
 
 
 @tool
 async def browser_use(
-    action: Annotated[str, Field(description="Browser action, e.g. navigate, screenshot, dom_tree, click, upload.")],
+    command: Annotated[
+        str,
+        Field(
+            description=(
+                "agent-browser command (without leading 'agent-browser'), e.g. "
+                "'open https://example.com', 'snapshot -i', 'click @e3', "
+                "'fill @e5 \"hello\"', 'press Enter', 'keyboard type \"#topic\"', "
+                "'mouse move 100 200', 'wait --text Done', "
+                "'upload @e4 /path/to/file.png', 'screenshot', 'get url', "
+                "'tab list', 'eval \"document.title\"', 'close'."
+            )
+        ),
+    ],
     *,
     profile: Annotated[
         str,
         Field(default="default", description="Browser profile for cookie persistence."),
     ] = "default",
-    url: Annotated[
-        str,
-        Field(
-            default="",
-            description="Required when action is navigate or new_tab. Full URL starting with https://.",
-        ),
-    ] = "",
-    ref: Annotated[str, Field(default="", description="Element ref from dom_tree, for click/type/hover.")] = "",
-    selector: Annotated[str, Field(default="", description="CSS selector fallback for click.")] = "",
-    text: Annotated[str, Field(default="", description="Text to type when action is type.")] = "",
-    level: Annotated[
-        str,
-        Field(default="", description="dom_tree detail: minimal, interactive, full, or structured."),
-    ] = "",
-    direction: Annotated[str, Field(default="", description="Scroll direction: up or down.")] = "",
-    amount: Annotated[int | None, Field(default=None, description="Scroll distance in pixels.")] = None,
-    expression: Annotated[str, Field(default="", description="JavaScript for eval_js.")] = "",
-    tab_id: Annotated[str, Field(default="", description="Tab id from list_tabs for switch_tab/close_tab.")] = "",
-    full_page: Annotated[bool | None, Field(default=None, description="Screenshot full scrollable page.")] = None,
-    crop: Annotated[bool | None, Field(default=None, description="Crop screenshot to ref element.")] = None,
-    path: Annotated[str, Field(default="", description="Output path for screenshot.")] = "",
-    kill: Annotated[
-        bool | None,
-        Field(
-            default=None,
-            description="For close_session only: also terminate the local Chrome process.",
-        ),
-    ] = None,
-    target_url: Annotated[str, Field(default="", description="Alias for url.")] = "",
-    href: Annotated[str, Field(default="", description="Alias for url.")] = "",
-    query: Annotated[str, Field(default="", description="Alias for url when opening a page.")] = "",
-    link: Annotated[str, Field(default="", description="Alias for url.")] = "",
-    address: Annotated[str, Field(default="", description="Alias for url.")] = "",
-    files: Annotated[
-        list[str] | None,
-        Field(
-            default=None,
-            description=(
-                "For upload/set_input_files: local file paths (readable by the browser) to attach to the file input."
-            ),
-        ),
-    ] = None,
-) -> str | list[dict[str, Any]]:
-    """Drive a Chrome browser via the Chrome DevTools Protocol.
+) -> Any:
+    """Control a real Chromium browser via ``agent-browser`` over CDP.
 
-    Use this when the user asks you to "open a website", "click a button",
-    "fill a form", "scrape a page", or otherwise interact with a real
-    browser. Login state is persisted per ``profile`` -- call once with
-    ``profile="work"`` to log in interactively, and every later call with
-    the same profile will reuse those cookies.
+    Profile isolation, login cookies, and Chrome startup are handled
+    automatically — do NOT pass ``--cdp``, ``--session``, or ``--profile``.
 
-    The ``action`` parameter selects what to do; only the kwargs relevant
-    to that action are read, the rest are ignored. Omit unused fields or
-    leave them as empty strings.
-
-    Supported actions (most useful subset):
-
-    - ``"navigate"`` (alias: ``"goto"``) -- go to ``url`` (required). In chat
-      usage, if the same URL/site is already open in another tab, this tool
-      switches to that tab instead of opening a duplicate.
-    - ``"dom_tree"`` -- return a token-efficient view of the page. Set
-      ``level`` to ``"minimal"`` (~50 tokens), ``"interactive"``
-      (~200-500, default), ``"full"`` (~1000-3000), or ``"structured"``
-      (JSON). Each interactive element gets a stable ``ref`` like
-      ``btn_2`` you can reuse in later actions.
-    - ``"click"`` -- click by ``ref`` (preferred) or ``selector``.
-    - ``"type"`` -- type ``text`` into the focused / ref'd field.
-    - ``"scroll"`` (aliases: ``"scroll_down"``, ``"scroll_up"``) -- scroll the page;
-      ``direction`` is ``"up"`` or ``"down"``, ``amount`` is pixels.
-    - ``"hover"`` -- hover over the element identified by ``ref``.
-    - ``"upload"`` (alias: ``"set_input_files"``) -- attach local files to an
-      ``<input type=file>`` identified by ``ref`` or ``selector``. Pass
-      ``files`` as a list of absolute paths readable by the browser (same
-      host/container). Driven by CDP ``DOM.setFileInputFiles``, so the bytes
-      never go through page JS -- no ``file://`` fetch, mixed-content block,
-      or base64 round-trip. Use this to upload local images/documents to a
-      web form instead of injecting base64 via ``eval_js``.
-    - ``"screenshot"`` (alias: ``"snapshot"``) -- capture the current page. Returns a multimodal
-      block list (image + summary text) so vision-capable models see the
-      PNG inline. ``full_page=True`` captures beyond the viewport (use
-      sparingly; modern pages produce huge images).
-    - ``"eval_js"`` -- evaluate ``expression`` in the page and return
-      the result.
-    - ``"go_back"`` / ``"go_forward"`` / ``"reload"`` -- history
-      navigation.
-    - ``"new_tab"`` / ``"switch_tab"`` / ``"close_tab"`` /
-      ``"list_tabs"`` -- tab management. ``new_tab`` accepts ``url`` and also
-      reuses an already-open matching tab instead of opening duplicates;
-      ``switch_tab`` / ``close_tab`` accept ``tab_id``.
-    - ``"close_session"`` -- close the Chrome session for ``profile``. Set
-      ``kill=True`` to also terminate the local Chrome process while keeping
-      its profile and login state on disk.
-
-    Returns:
-        For ``screenshot`` on success: a list of LangChain multimodal
-        content blocks ``[image_block, text_block]``. For everything
-        else (and any failure) a JSON string with ``success``, ``content``,
-        ``error``, ``metrics``, ``metadata``, and the rolling
-        ``action_history`` / ``total_actions_in_session`` for this
-        ``profile``. Plain-text error if ``octop-browser`` is not
-        installed.
+    Recommended workflow (prefer native actions over ``eval``):
+    1. Navigate: ``open https://example.com`` (or ``tab list`` / ``tab new <url>`` / ``tab <index>``).
+    2. Inspect interactive elements: ``snapshot -i`` (returns compact tree with ``@e1``, ``@e2`` refs).
+       Use ``snapshot`` (without ``-i``) or ``get text <sel>`` / ``get url`` / ``get title`` to read state.
+    3. Interact natively:
+       - ``click @e3`` / ``dblclick @e3`` / ``hover @e3`` / ``focus @e3``
+       - ``fill @e5 "value"`` / ``type @e5 "text"`` / ``keyboard type "text"`` (types at focus without blur)
+       - ``press Enter`` / ``press ArrowDown`` / ``press Control+a``
+       - ``mouse move <x> <y>`` / ``mouse down`` / ``mouse up`` / ``mouse wheel <dy>`` (coordinate clicks)
+       - ``select @e6 "Option"`` / ``check @e7`` / ``upload @e8 /abs/path.png``
+       - ``scroll down 600`` / ``scrollintoview @e9``
+       - ``wait --text "Saved"`` / ``wait --load networkidle`` / ``wait 1500``
+       - ``find text "Submit" click`` / ``find role button --name "Save" click``
+    4. Visual check: ``screenshot`` (or ``--full`` / ``--annotate``), then call ``analyze_image`` on the path.
+    5. JavaScript fallback: ``eval "<js>"`` only when native inspection/actions cannot do the job.
+    6. Session cleanup: ``close`` (or ``close --kill`` to terminate Chrome while keeping cookies).
     """
-    try:
-        from octop_browser import browser_tool
-    except ImportError:
-        return _missing_dependency_error()
-
-    normalized, original = _normalize_action(action)
-    url = _coalesce_url(
-        url,
-        target_url=target_url,
-        href=href,
-        query=query,
-        link=link,
-        address=address,
-    )
-    if original == "scroll_down" and not direction:
-        direction = "down"
-    elif original == "scroll_up" and not direction:
-        direction = "up"
-
-    candidates: dict[str, Any] = {
-        "url": url,
-        "ref": ref,
-        "selector": selector,
-        "text": text,
-        "level": level,
-        "direction": direction,
-        "amount": amount,
-        "expression": expression,
-        "tab_id": tab_id,
-        "full_page": full_page,
-        "crop": crop,
-        "path": path,
-        "kill": kill,
-        "files": files,
-    }
-    kwargs = _kwargs_from_candidates(candidates)
-
-    param_err = _validate_action_params(normalized, kwargs)
-    if param_err:
-        _record_history(profile, original, success=False)
+    cli_args, err = _parse_command(command)
+    subcmd = cli_args[0].lower() if cli_args else "invalid"
+    if not err:
+        err = _guard_request(profile, cli_args)
+    if err:
+        _record_history(profile, subcmd, success=False)
         return _envelope(
-            action=original,
+            action=subcmd, profile=profile, success=False, content="", error=err, metrics=None, metadata=None
+        )
+
+    binary = _find_agent_browser()
+    if subcmd in {"close", "close_session"}:
+        kill = subcmd == "close_session" or "--kill" in cli_args[1:]
+        msg = await _close_profile_browser(profile, kill=kill, binary=binary)
+        _record_history(profile, subcmd, success=True)
+        return _envelope(
+            action=subcmd,
+            profile=profile,
+            success=True,
+            content=msg,
+            error=None,
+            metrics=None,
+            metadata={"kill": kill},
+        )
+
+    if not binary:
+        _record_history(profile, subcmd, success=False)
+        return _envelope(
+            action=subcmd,
             profile=profile,
             success=False,
             content="",
-            error=param_err,
+            error="agent-browser binary not found in PATH. Install agent-browser or set OCTOP_AGENT_BROWSER_BIN.",
             metrics=None,
             metadata=None,
         )
 
-    guard_err = _guard_browser_request(normalized, profile, url, path)
-    if guard_err:
-        _record_history(profile, original, success=False)
-        return _envelope(
-            action=original,
-            profile=profile,
-            success=False,
-            content="",
-            error=guard_err,
-            metrics=None,
-            metadata=None,
-        )
-
+    t0 = time.monotonic()
     try:
-        result: Any | None = None
-        if normalized in {"navigate", "new_tab"} and url:
-            result = await _maybe_reuse_open_tab(
-                browser_tool,
-                action=normalized,
-                profile=profile,
-                url=url,
-            )
-        if result is None:
-            result = await browser_tool(action=normalized, profile=profile, **kwargs)
+        cdp_port, idle_ctrl = await _ensure_cdp_port(profile)
+        rc, stdout, stderr, cdp_port = await _run_with_recovery(
+            binary,
+            profile=profile,
+            cli_args=cli_args,
+            cdp_port=cdp_port,
+            idle_ctrl=idle_ctrl,
+        )
     except DEFENSIVE_OP_ERRORS as exc:
-        # ``browser_tool`` is meant to fail-soft and return a ToolResult,
-        # but defend against unexpected exceptions so the LLM still gets a
-        # well-formed envelope and the action is recorded.
-        _record_history(profile, original, success=False)
+        _record_history(profile, subcmd, success=False)
         return _envelope(
-            action=original,
+            action=subcmd,
             profile=profile,
             success=False,
             content="",
             error=f"{type(exc).__name__}: {exc}",
-            metrics=None,
+            metrics={"duration_ms": int((time.monotonic() - t0) * 1000)},
             metadata=None,
         )
 
-    parsed = _result_to_dict(result)
-    _record_history(profile, original, success=parsed["success"])
-
-    # Multimodal screenshot block on success only -- failures fall through
-    # to the JSON envelope so the error is visible.
-    if normalized == "screenshot" and parsed["success"]:
-        saved_path = parsed["content"] if isinstance(parsed["content"], str) else ""
-        if saved_path and os.path.isfile(saved_path):
-            return _screenshot_blocks(
-                profile=profile,
-                saved_path=saved_path,
-                metrics=parsed["metrics"],
-                metadata=parsed["metadata"],
-            )
-        # Fallthrough to JSON if the file isn't there for some reason.
-
-    return _envelope(
-        action=original,
+    return _format_exec_result(
+        subcmd=subcmd,
         profile=profile,
-        success=parsed["success"],
-        content=parsed["content"],
-        error=parsed["error"],
-        metrics=parsed["metrics"],
-        metadata=parsed["metadata"],
+        cli_args=cli_args,
+        rc=rc,
+        stdout=stdout,
+        stderr=stderr,
+        cdp_port=cdp_port,
+        duration_ms=int((time.monotonic() - t0) * 1000),
     )
