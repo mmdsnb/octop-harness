@@ -368,7 +368,7 @@ class ACPService:
                 available_modes=opened.available_modes,
                 default_mode_id=opened.default_mode_id,
             )
-        except ASYNC_DEFENSIVE_OP_ERRORS:
+        except BaseException:
             await exit_stack.aclose()
             raise
 
@@ -457,10 +457,26 @@ class ACPService:
 
         permission_task = asyncio.create_task(conversation.client.wait_for_permission_request())
         try:
-            done, _ = await asyncio.wait(
-                {prompt_task, permission_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            try:
+                done, _ = await asyncio.wait(
+                    {prompt_task, permission_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            except asyncio.CancelledError:
+                with contextlib.suppress(OSError, RuntimeError, TimeoutError, asyncio.CancelledError):
+                    await asyncio.wait_for(
+                        conversation.conn.cancel(session_id=conversation.acp_session_id),
+                        timeout=0.5,
+                    )
+                if not prompt_task.done():
+                    with contextlib.suppress(OSError, RuntimeError, TimeoutError, asyncio.CancelledError):
+                        await asyncio.wait_for(asyncio.shield(prompt_task), timeout=1.0)
+                if not prompt_task.done():
+                    prompt_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(prompt_task, timeout=0.5)
+                conversation.prompt_task = None
+                raise
             if permission_task in done and conversation.client.pending_permission is not None:
                 finished_event = await conversation.client.finish_prompt()
                 return {

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from langchain_core.messages import AIMessageChunk, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -465,3 +467,89 @@ async def test_managed_graph_streams_and_stores_tool_raw_input() -> None:
         {"name": "shell", "args": {"command": "git status"}, "id": "call-sh-1", "type": "tool_call"},
         {"name": "execute", "args": {"command": "pwd"}, "id": "call-sh-2", "type": "tool_call"},
     ]
+
+
+class _HangingService(_Service):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
+        await kwargs["on_message"]({"type": "reasoning_delta", "text": "thinking..."}, False)
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        return {"status": "completed", "event": None}
+
+
+async def test_managed_astream_cancels_background_turn_on_early_close() -> None:
+    from octop_harness.acp.managed import AcpRunnerChatModel
+
+    service = _HangingService()
+    model = AcpRunnerChatModel(
+        runner="opencode",
+        cwd="/tmp",
+        thread_id="thread-hang",
+        service=service,
+    )
+    stream = model._astream([HumanMessage(content="long task")])
+    first = await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+    assert first.message.additional_kwargs["reasoning_content"] == "thinking..."
+    await asyncio.wait_for(service.started.wait(), timeout=1.0)
+
+    await asyncio.wait_for(stream.aclose(), timeout=1.0)
+    assert service.cancelled.is_set()
+
+
+async def test_service_wait_for_prompt_outcome_cancels_prompt_and_clears_slot() -> None:
+    from contextlib import AsyncExitStack
+
+    from octop_harness.acp.models import ACPConfig
+    from octop_harness.acp.service import ACPService, _Conversation
+
+    cancelled_sessions: list[str] = []
+    prompt_gate = asyncio.Event()
+
+    class _FakeConn:
+        async def cancel(self, *, session_id: str) -> None:
+            cancelled_sessions.append(session_id)
+            prompt_gate.set()
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.pending_permission = None
+            self._ev = asyncio.Event()
+
+        async def wait_for_permission_request(self) -> None:
+            await self._ev.wait()
+
+        async def finish_prompt(self) -> None:
+            return None
+
+    async def _fake_prompt() -> None:
+        await prompt_gate.wait()
+
+    service = ACPService(config=ACPConfig(runners={}))
+    conv = _Conversation(
+        thread_id="t1",
+        runner="opencode",
+        acp_session_id="sess-123",
+        cwd="/tmp",
+        conn=_FakeConn(),
+        process=SimpleNamespace(pid=0),
+        client=_FakeClient(),
+        exit_stack=AsyncExitStack(),
+        turn_lock=asyncio.Lock(),
+    )
+    conv.prompt_task = asyncio.create_task(_fake_prompt())
+    wait_task = asyncio.create_task(service._wait_for_prompt_outcome(conversation=conv))
+    await asyncio.sleep(0.05)
+    wait_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(wait_task, timeout=1.0)
+    assert cancelled_sessions == ["sess-123"]
+    assert conv.prompt_task is None

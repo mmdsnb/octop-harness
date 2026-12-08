@@ -708,7 +708,13 @@ class AcpRunnerChatModel(BaseChatModel):
         try:
             async for chunk in _iter_queued_chunks(self, queue):
                 yield chunk
-        finally:
+        except BaseException:
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(task, timeout=2.0)
+            raise
+        else:
             await task
 
 
