@@ -207,7 +207,7 @@ class ACPHostedClient:
             return None
         title = str(getattr(update, "title", None) or "unknown")
         kind = str(getattr(update, "kind", None) or "other")
-        return {
+        event: dict[str, Any] = {
             "type": "tool_start" if isinstance(update, ToolCallStart) else "tool_update",
             "name": title,
             "call_id": call_id,
@@ -217,6 +217,24 @@ class ACPHostedClient:
             "status": str(getattr(update, "status", None) or ""),
             "output": _tool_output_text(update),
         }
+        raw_input = _tool_raw_input(update)
+        if raw_input is not None:
+            event["raw_input"] = raw_input
+        return event
+
+
+def _tool_raw_input(update: Any) -> Any:
+    """Return non-empty ``raw_input`` arguments from an ACP tool update."""
+    raw = getattr(update, "raw_input", None)
+    if raw is None:
+        raw = getattr(update, "rawInput", None)
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list)) and not raw:
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    return raw
 
 
 def _tool_output_text(update: Any) -> str:

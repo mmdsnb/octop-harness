@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -124,13 +125,78 @@ def _tool_finished(payload: dict[str, Any]) -> bool:
     return str(payload.get("status") or "") in {"completed", "failed"}
 
 
+def _last_json_object(text: str) -> dict[str, Any] | None:
+    """Extract the last balanced JSON object from concatenated argument chunks."""
+    depth = 0
+    start = -1
+    last_obj: str | None = None
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            if depth == 0:
+                start = idx
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                last_obj = text[start : idx + 1]
+                start = -1
+    if last_obj is None:
+        return None
+    try:
+        parsed = json.loads(last_obj)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def parse_tool_args_dict(raw: Any) -> dict[str, Any] | None:
+    """Parse tool arguments into a dict, tolerating concatenated JSON objects."""
+    if isinstance(raw, dict):
+        return dict(raw)
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    try:
+        loaded = json.loads(trimmed)
+    except ValueError:
+        return _last_json_object(trimmed)
+    if isinstance(loaded, dict):
+        return loaded
+    return None
+
+
+def serialize_tool_args(raw_input: Any) -> str:
+    """Serialize ACP ``raw_input`` into a JSON object string for ``tool_call_chunks``."""
+    if raw_input is None:
+        return ""
+    if isinstance(raw_input, dict):
+        return json.dumps(raw_input, ensure_ascii=False) if raw_input else ""
+    if isinstance(raw_input, str):
+        trimmed = raw_input.strip()
+        if not trimmed:
+            return ""
+        parsed = parse_tool_args_dict(trimmed)
+        if parsed is not None:
+            return json.dumps(parsed, ensure_ascii=False) if parsed else ""
+        return json.dumps({"input": raw_input}, ensure_ascii=False)
+    if isinstance(raw_input, list) and not raw_input:
+        return ""
+    return json.dumps({"input": raw_input}, ensure_ascii=False)
+
+
 def _tool_chunks(
     payload: dict[str, Any],
     opened: dict[str, int],
     tool_index: int,
+    seen_args: dict[str, str] | None = None,
 ) -> tuple[list[ChatGenerationChunk], int]:
-    """Open a tool card once, then close it when ACP reports the call finished."""
+    """Open a tool card once, emit argument updates, and close when finished."""
     call_id = str(payload.get("call_id") or "")
+    name = str(payload.get("name") or "tool")
+    raw_input = payload.get("raw_input") if "raw_input" in payload else payload.get("args")
+    args_str = serialize_tool_args(raw_input)
     chunks: list[ChatGenerationChunk] = []
     if call_id not in opened:
         opened[call_id] = tool_index
@@ -141,8 +207,8 @@ def _tool_chunks(
                     content="",
                     tool_call_chunks=[
                         {
-                            "name": str(payload.get("name") or "tool"),
-                            "args": "{}",
+                            "name": name,
+                            "args": args_str,
                             "id": call_id,
                             "index": opened[call_id],
                         }
@@ -150,8 +216,30 @@ def _tool_chunks(
                 )
             )
         )
+        if seen_args is not None and args_str:
+            seen_args[call_id] = args_str
+    elif args_str and (seen_args is None or seen_args.get(call_id) != args_str):
+        chunks.append(
+            ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": "",
+                            "args": args_str,
+                            "id": call_id,
+                            "index": opened[call_id],
+                        }
+                    ],
+                )
+            )
+        )
+        if seen_args is not None:
+            seen_args[call_id] = args_str
     if _tool_finished(payload):
         opened.pop(call_id, None)
+        if seen_args is not None:
+            seen_args.pop(call_id, None)
         chunks.append(_tool_result_chunk(payload))
     return chunks, tool_index
 
@@ -180,6 +268,7 @@ async def _iter_queued_chunks(
     yielded = False
     tool_index = 0
     opened: dict[str, int] = {}
+    seen_args: dict[str, str] = {}
     while True:
         item = await queue.get()
         if item is None:
@@ -187,7 +276,7 @@ async def _iter_queued_chunks(
         kind, payload = item
         yielded = True
         if kind == "tool" and isinstance(payload, dict):
-            tool_chunks, tool_index = _tool_chunks(payload, opened, tool_index)
+            tool_chunks, tool_index = _tool_chunks(payload, opened, tool_index, seen_args)
             for tool_chunk in tool_chunks:
                 yield tool_chunk
             continue
@@ -210,6 +299,36 @@ async def _iter_queued_chunks(
 def _stream_message(chunk: Any) -> Any:
     message = getattr(chunk, "message", None)
     return message if message is not None else chunk
+
+
+def _record_tool_call_chunk(
+    call: dict[str, Any],
+    tools: list[dict[str, Any]],
+    tools_by_id: dict[str, dict[str, Any]],
+) -> bool:
+    """Record one streamed ``tool_call_chunk`` and merge its JSON arguments."""
+    call_id = str(call.get("id") or "")
+    if not call_id:
+        return False
+    record = tools_by_id.get(call_id)
+    if record is None:
+        record = {
+            "id": call_id,
+            "name": str(call.get("name") or "tool"),
+            "args": {},
+            "output": "",
+            "failed": False,
+        }
+        tools_by_id[call_id] = record
+        tools.append(record)
+    call_args = call.get("args")
+    if isinstance(call_args, str) and call_args.strip():
+        buf = str(record.get("_args_buf") or "") + call_args
+        record["_args_buf"] = buf
+        parsed = parse_tool_args_dict(call_args) or parse_tool_args_dict(buf)
+        if parsed is not None:
+            record["args"] = parsed
+    return True
 
 
 def _collect_managed_chunk(
@@ -239,21 +358,8 @@ def _collect_managed_chunk(
         return
     opened = False
     for call in getattr(message, "tool_call_chunks", None) or []:
-        if not isinstance(call, dict):
-            continue
-        call_id = str(call.get("id") or "")
-        if not call_id or call_id in tools_by_id:
+        if isinstance(call, dict) and _record_tool_call_chunk(call, tools, tools_by_id):
             opened = True
-            continue
-        record = {
-            "id": call_id,
-            "name": str(call.get("name") or "tool"),
-            "output": "",
-            "failed": False,
-        }
-        tools_by_id[call_id] = record
-        tools.append(record)
-        opened = True
     if opened:
         return
     reasoning = extra.get("reasoning_content")
@@ -291,7 +397,14 @@ def _managed_history_messages(
         stored.append(
             AIMessage(
                 content="",
-                tool_calls=[{"name": name, "args": {}, "id": call_id, "type": "tool_call"}],
+                tool_calls=[
+                    {
+                        "name": name,
+                        "args": dict(record.get("args") or {}),
+                        "id": call_id,
+                        "type": "tool_call",
+                    }
+                ],
                 additional_kwargs={"octop_managed_streamed": True},
             )
         )

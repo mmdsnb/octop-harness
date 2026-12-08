@@ -341,3 +341,127 @@ def test_protocol_keeps_stored_managed_tools_off_the_live_channel() -> None:
         }
     )
     assert [event["type"] for event in events] == ["state_update"]
+
+
+def test_client_tool_event_captures_non_empty_raw_input() -> None:
+    from octop_harness.acp.client import ACPHostedClient
+    from octop_harness.acp.models import ACPRunnerConfig
+
+    client = ACPHostedClient(
+        runner_name="opencode",
+        runner_config=ACPRunnerConfig(command="opencode", args=["acp"]),
+        cwd="/tmp",
+    )
+    start_evt = client._tool_event_from_state(
+        SimpleNamespace(
+            tool_call_id="call-raw-1",
+            title="shell",
+            kind="execute",
+            status="in_progress",
+            raw_input={"command": "ls -la"},
+            content=None,
+        )
+    )
+    assert start_evt is not None
+    assert start_evt["raw_input"] == {"command": "ls -la"}
+
+    empty_evt = client._tool_event_from_state(
+        SimpleNamespace(
+            tool_call_id="call-raw-2",
+            title="shell",
+            kind="execute",
+            status="in_progress",
+            raw_input={},
+            content=None,
+        )
+    )
+    assert empty_evt is not None
+    assert "raw_input" not in empty_evt
+
+
+class _RawInputService(_Service):
+    async def run_turn(self, **kwargs: Any) -> dict[str, Any]:
+        blocks = kwargs["prompt_blocks"]
+        self.prompts.append(str(blocks[0]["text"]))
+        # Tool 1: raw_input arrives on tool_start and repeats on tool_update
+        await kwargs["on_message"](
+            {
+                "type": "tool_start",
+                "name": "shell",
+                "call_id": "call-sh-1",
+                "status": "in_progress",
+                "raw_input": {"command": "git status"},
+            },
+            False,
+        )
+        await kwargs["on_message"](
+            {
+                "type": "tool_update",
+                "name": "shell",
+                "call_id": "call-sh-1",
+                "status": "completed",
+                "raw_input": {"command": "git status"},
+                "output": "clean",
+            },
+            False,
+        )
+        # Tool 2: empty at start, raw_input arrives on tool_update
+        await kwargs["on_message"](
+            {
+                "type": "tool_start",
+                "name": "execute",
+                "call_id": "call-sh-2",
+                "status": "in_progress",
+            },
+            False,
+        )
+        await kwargs["on_message"](
+            {
+                "type": "tool_update",
+                "name": "execute",
+                "call_id": "call-sh-2",
+                "status": "completed",
+                "raw_input": {"command": "pwd"},
+                "output": "/tmp",
+            },
+            False,
+        )
+        await kwargs["on_message"]({"type": "text_delta", "text": "done"}, False)
+        return {"status": "completed", "event": None}
+
+
+async def test_managed_graph_streams_and_stores_tool_raw_input() -> None:
+    import json
+
+    service = _RawInputService()
+    graph = build_managed_graph(
+        runner="opencode",
+        acp_config=None,  # type: ignore[arg-type]
+        cwd="/tmp",
+        service=service,
+    )
+    streamed_args: dict[str, str] = {}
+    async for item in graph.astream(
+        {"messages": [HumanMessage(content="check repo")]},
+        config={"configurable": {"thread_id": "thread-raw-input"}},
+        stream_mode="messages",
+    ):
+        message = item[0] if isinstance(item, tuple) else item
+        if not isinstance(message, AIMessageChunk):
+            continue
+        for call in getattr(message, "tool_call_chunks", None) or []:
+            cid = str(call.get("id") or "")
+            streamed_args[cid] = streamed_args.get(cid, "") + str(call.get("args") or "")
+
+    assert json.loads(streamed_args["call-sh-1"]) == {"command": "git status"}
+    assert json.loads(streamed_args["call-sh-2"]) == {"command": "pwd"}
+
+    stored = await graph.ainvoke(
+        {"messages": [HumanMessage(content="check repo")]},
+        config={"configurable": {"thread_id": "thread-raw-input-2"}},
+    )
+    tool_calls = [call for msg in stored["messages"] for call in (getattr(msg, "tool_calls", None) or [])]
+    assert tool_calls == [
+        {"name": "shell", "args": {"command": "git status"}, "id": "call-sh-1", "type": "tool_call"},
+        {"name": "execute", "args": {"command": "pwd"}, "id": "call-sh-2", "type": "tool_call"},
+    ]
